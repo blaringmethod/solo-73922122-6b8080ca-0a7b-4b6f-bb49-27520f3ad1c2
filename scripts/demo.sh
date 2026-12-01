@@ -50,3 +50,48 @@ curl -s "$BASE/exams/conflict-demo/screening?passline=60" | pp
 
 echo; echo "== 9. 冲突后已录分照留（查看考试数据） =="
 curl -s "$BASE/exams/conflict-demo" | pp
+
+echo; echo "== 10. 背分错行核查：清空演示考试，录入 5 个背面整数分 =="
+curl -s -X DELETE "$BASE/exams/reorder-demo" >/dev/null || true
+for pair in "S01 10" "S02 20" "S03 30" "S04 40" "S05 50"; do
+  set -- $pair
+  curl -s -X PUT "$BASE/exams/reorder-demo/backs/$1/score" \
+    -H 'Content-Type: application/json' -d "{\"score\": $2}" >/dev/null
+done
+curl -s "$BASE/exams/reorder-demo" | pp
+
+echo; echo "== 11. 只核实一条（S02 实为 10）→ 多解，列出分歧背页与可能分数 =="
+curl -s -X POST "$BASE/exams/reorder-demo/back-reorder-checks" \
+  -H 'Content-Type: application/json' \
+  -d '{"segment_scan_ids": ["S01","S02","S03","S04","S05"],
+       "verified_scores": [{"scan_id": "S02", "score": 10}]}' | pp
+
+echo; echo "== 12. 补查 S01 实为 20 → 唯一解，返回改单号 =="
+ORDER_RESP=$(curl -s -X POST "$BASE/exams/reorder-demo/back-reorder-checks" \
+  -H 'Content-Type: application/json' \
+  -d '{"segment_scan_ids": ["S01","S02","S03","S04","S05"],
+       "verified_scores": [{"scan_id": "S02", "score": 10},
+                           {"scan_id": "S01", "score": 20}]}')
+echo "$ORDER_RESP" | pp
+ORDER_ID=$(echo "$ORDER_RESP" | python3 -c 'import json,sys;print(json.load(sys.stdin)["order_id"])')
+
+echo; echo "== 13. 凭改单号一次确认改单（回执） =="
+curl -s -X POST "$BASE/correction-orders/$ORDER_ID/confirm" | pp
+
+echo; echo "== 14. 重送已确认单 → 只返回原回执，不重复改分 =="
+curl -s -X POST "$BASE/correction-orders/$ORDER_ID/confirm" \
+  | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d["status"], d["receipt"]["order_id"])'
+
+echo; echo "== 15. 旧单退回演示：再开一单，段内重录（即使改回原值）后确认 =="
+# 当前分数 S01=20 S02=10 S03=30 S04=40 S05=50；取 S03 实为 40、S04 实为 30 开单
+ORDER2=$(curl -s -X POST "$BASE/exams/reorder-demo/back-reorder-checks" \
+  -H 'Content-Type: application/json' \
+  -d '{"segment_scan_ids": ["S01","S02","S03","S04","S05"],
+       "verified_scores": [{"scan_id": "S03", "score": 40},
+                           {"scan_id": "S04", "score": 30}]}' \
+  | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("order_id",""))')
+# 把 S05 重录为原值 50：版本号仍 +1，旧单即刻退回
+curl -s -X PUT "$BASE/exams/reorder-demo/backs/S05/score" \
+  -H 'Content-Type: application/json' -d '{"score": 50}' >/dev/null
+curl -s "$BASE/correction-orders/$ORDER2" | pp
+curl -s -X POST "$BASE/correction-orders/$ORDER2/confirm" | pp || true
